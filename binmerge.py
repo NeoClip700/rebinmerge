@@ -26,8 +26,15 @@
 #
 #
 import argparse, re, os, sys, textwrap, traceback
+from typing import Literal, TypedDict
 VERBOSE = False
 VERSION_STRING = "1.0.3"
+TypeTrack = Literal["AUDIO", "CDG", "MODE1/2048", "MODE1/2352", "MODE2/2336", "MODE2/2352", "CDI/2336", "CDI/2352"]
+sectorSize = 2352
+class Index(TypedDict):
+  id: str
+  stamp: str
+  fileOffset: int
 
 def print_license():
   print(textwrap.dedent(f"""
@@ -61,40 +68,72 @@ def err(s: str):
 def inf(s: str):
   print(f"[INFO]\t{s}")
 
-class Track:
-  globalBlocksize: int | None = None
-
-  def __init__(self, num: int, track_type: str):
-    self.num = num # Track number
-    self.indexes: list[dict[str, int | str]] = []
-    self.track_type = track_type
-    self.sectors: int | None = None
-    self.file_offset = None
-
-    # All possible blocksize types. You cannot mix types on a disc, so we will use the first one we see and lock it in.
-    #
-    # AUDIO – Audio/Music (2352)
-    # CDG – Karaoke CD+G (2448)
-    # MODE1/2048 – CDROM Mode1 Data (cooked)
-    # MODE1/2352 – CDROM Mode1 Data (raw)
-    # MODE2/2336 – CDROM-XA Mode2 Data
-    # MODE2/2352 – CDROM-XA Mode2 Data
-    # CDI/2336 – CDI Mode2 Data
-    # CDI/2352 – CDI Mode2 Data
-    if not Track.globalBlocksize:
-      match track_type:
-        case "CDG": Track.globalBlocksize = 2448
-        case "AUDIO" | "MODE1/2352" | "MODE2/2352" | "CDI/2352": Track.globalBlocksize = 2352
-        case "MODE2/2336" | "CDI/2336": Track.globalBlocksize = 2336
-        case "MODE1/2048": Track.globalBlocksize = 2048
-        case _: pass
-      dbg(f"Locked blocksize to {Track.globalBlocksize}")
-
-class File:
-  def __init__(self, filename: str):
-    self.filename = filename
+class Bin:
+  def __init__(self, path: str):
+    self.path = path
     self.tracks: list[Track] = []
-    self.size = os.path.getsize(filename)
+    self.size = os.path.getsize(self.path)
+
+class Cue:
+  def __init__(self, cuePath: str):
+    self.cue = open(cuePath, "r")
+    self.directory = os.path.dirname(cuePath)
+    self.files: list[Bin] = []
+  
+  def readCue(self):
+    currentFile: Bin | None = None
+    currentTrack: Track | None = None
+    for line in self.cue:
+      match line[:5]:
+        case "FILE ":
+          reg = re.search(r"\"(.+?)\"", line)
+          assert reg is not None
+          path = os.path.join(self.directory, reg.group(1))
+          if not os.access(path, os.F_OK | os.R_OK):
+            err(f"Bin file not found, or is not readable: {path}")
+            raise BinFilesMissingException
+          else:
+            currentFile = Bin(path)
+            self.files.append(currentFile)
+        case "TRACK":
+          sec = line.split(" ")
+          if currentFile is not None:
+            currentTrack = Track(int(sec[1]), sec[2]) #type:ignore
+            currentFile.tracks.append(currentTrack)
+        case "INDEX":
+          sec = line.split(" ")
+          if currentTrack is not None:
+            currentTrack.indexes.append({"id": sec[1], "stamp": sec[2], "fileOffset": cuestamp_to_sectors(sec[2])})
+    if VERBOSE:
+      for f in self.files:
+        dbg("-- File --")
+        dbg(f"Path: {f.path}")
+        dbg(f"Size: {f.size}")
+        dbg("Tracks:")
+        for t in f.tracks:
+          dbg("\t-- Track --")
+          dbg(f"\tTrack number: {t.trackNum}")
+          dbg(f"\tType: {t.trackType}")
+          if t.sectors: 
+            dbg(f"\tSectors: {t.sectors}")
+          dbg(f"\tIndexes: {repr(t.indexes)}")
+    return self.files
+
+class Track:
+  def __init__(self, trackNum: int, trackType: TypeTrack):
+    global sectorSize
+    self.trackNum = trackNum
+    self.indexes: list[Index] = []
+    self.trackType = trackType
+    self.sectors = 0
+    if sectorSize == 2352:
+      match self.trackType:
+        case "CDG": sectorSize = 2448
+        case "MODE2/2336" | "CDI/2336": sectorSize = 2336
+        case "MODE1/2048": sectorSize = 2048
+        case _: pass
+      if sectorSize != 2352:
+        dbg(f"Track type \"{self.trackType}\" detected; sector size changed to {sectorSize}")
 
 class ZeroBinFilesException(Exception):
   pass
@@ -102,72 +141,14 @@ class ZeroBinFilesException(Exception):
 class BinFilesMissingException(Exception):
   pass
 
-def read_cue_file(cue_path: str):
-  files: list[File] = []
-  this_track = None
-  this_file: File | None = None
-  bin_files_missing = False
-
-  cue = open(cue_path, "r")
-  for line in cue:
-    m = re.search(r"FILE \"?(.*?)\"? BINARY", line)
-    if m:
-      this_path = os.path.join(os.path.dirname(cue_path), m.group(1))
-      if not (os.path.isfile(this_path) or os.access(this_path, os.R_OK)):
-        err(f"Bin file not found or not readable: {this_path}")
-        bin_files_missing = True
-      else:
-        this_file = File(this_path)
-        files.append(this_file)
-      continue
-
-    m = re.search(r"TRACK (\d+) ([^\s]*)", line)
-    if m and this_file:
-      this_track = Track(int(m.group(1)), m.group(2))
-      this_file.tracks.append(this_track)
-      continue
-
-    m = re.search(r"INDEX (\d+) (\d+:\d+:\d+)", line)
-    if m and this_track:
-      this_track.indexes.append({"id": int(m.group(1)), "stamp": m.group(2), "file_offset":cuestamp_to_sectors(m.group(2))})
-      continue
-
-  if bin_files_missing:
-    raise BinFilesMissingException
-
-  if not len(files):
-    raise ZeroBinFilesException
-
-  if len(files) == 1:
-    # only 1 file, assume splitting, calc sectors of each
-    next_item_offset = files[0].size // Track.globalBlocksize
-    for t in reversed(files[0].tracks):
-      t.sectors = next_item_offset - t.indexes[0]["file_offset"] # Indexes needs to be a typed dict, right now it's upset cuz it doesn't know if file_offset is a str or int
-      next_item_offset = t.indexes[0]["file_offset"]
-
-  for f in files:
-    dbg("-- File --")
-    dbg(f"Filename: {f.filename}")
-    dbg(f"Size: {f.size}")
-    dbg("Tracks:")
-
-    for t in f.tracks:
-      dbg("  -- Track --")
-      dbg(f"  Num: {t.num}")
-      dbg(f"  Type: {t.track_type}")
-      if t.sectors: dbg(f"  Sectors: {t.sectors}")
-      dbg(f"  Indexes: {repr(t.indexes)}")
-  return files
-
-
-def sectors_to_cuestamp(sectors: int):
+def sect_to_stamp(sectorCount: int):
   # 75 sectors per second
-  minutes = sectors / 4500
-  seconds = (sectors % 4500) / 75
-  fields = sectors % 75
+  minutes = sectorCount / 4500
+  seconds = (sectorCount % 4500) / 75
+  fields = sectorCount % 75
   return f"{minutes:02d}:{seconds:02d}:{fields:02d}"
 
-def cuestamp_to_sectors(stamp: str):
+def stamp_to_sect(stamp: str):
   # 75 sectors per second
   m = re.match(r"(\d+):(\d+):(\d+)", stamp)
   minutes = int(m.group(1))
