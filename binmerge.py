@@ -25,16 +25,18 @@
 #  Please report any bugs on GitHub: https://github.com/putnam/binmerge
 #
 #
-import argparse, re, os, sys, textwrap, traceback
-from typing import Literal, TypedDict
+import argparse, os, sys, textwrap, traceback
+from typing import Literal, TypedDict, overload
 VERBOSE = False
 VERSION_STRING = "1.0.3"
 TypeTrack = Literal["AUDIO", "CDG", "MODE1/2048", "MODE1/2352", "MODE2/2336", "MODE2/2352", "CDI/2336", "CDI/2352"]
 sectorSize = 2352
-class Index(TypedDict):
-  id: str
-  stamp: str
-  fileOffset: int
+
+class ZeroBinFilesException(Exception):
+  pass
+
+class BinFilesMissingException(Exception):
+  pass
 
 def print_license():
   print(textwrap.dedent(f"""
@@ -68,61 +70,13 @@ def err(s: str):
 def inf(s: str):
   print(f"[INFO]\t{s}")
 
-class Bin:
-  def __init__(self, path: str):
-    self.path = path
-    self.tracks: list[Track] = []
-    self.size = os.path.getsize(self.path)
-
-class Cue:
-  def __init__(self, cuePath: str):
-    self.cue = open(cuePath, "r")
-    self.directory = os.path.dirname(cuePath)
-    self.files: list[Bin] = []
-  
-  def readCue(self):
-    currentFile: Bin | None = None
-    currentTrack: Track | None = None
-    for line in self.cue:
-      match line[:5]:
-        case "FILE ":
-          reg = re.search(r"\"(.+?)\"", line)
-          assert reg is not None
-          path = os.path.join(self.directory, reg.group(1))
-          if not os.access(path, os.F_OK | os.R_OK):
-            err(f"Bin file not found, or is not readable: {path}")
-            raise BinFilesMissingException
-          else:
-            currentFile = Bin(path)
-            self.files.append(currentFile)
-        case "TRACK":
-          sec = line.split(" ")
-          if currentFile is not None:
-            currentTrack = Track(int(sec[1]), sec[2]) #type:ignore
-            currentFile.tracks.append(currentTrack)
-        case "INDEX":
-          sec = line.split(" ")
-          if currentTrack is not None:
-            currentTrack.indexes.append({"id": sec[1], "stamp": sec[2], "fileOffset": cuestamp_to_sectors(sec[2])})
-    if VERBOSE:
-      for f in self.files:
-        dbg("-- File --")
-        dbg(f"Path: {f.path}")
-        dbg(f"Size: {f.size}")
-        dbg("Tracks:")
-        for t in f.tracks:
-          dbg("\t-- Track --")
-          dbg(f"\tTrack number: {t.trackNum}")
-          dbg(f"\tType: {t.trackType}")
-          if t.sectors: 
-            dbg(f"\tSectors: {t.sectors}")
-          dbg(f"\tIndexes: {repr(t.indexes)}")
-    return self.files
+class Index(TypedDict):
+  stamp: str
+  fileOffset: int
 
 class Track:
-  def __init__(self, trackNum: int, trackType: TypeTrack):
+  def __init__(self, trackType: TypeTrack):
     global sectorSize
-    self.trackNum = trackNum
     self.indexes: list[Index] = []
     self.trackType = trackType
     self.sectors = 0
@@ -134,45 +88,178 @@ class Track:
         case _: pass
       if sectorSize != 2352:
         dbg(f"Track type \"{self.trackType}\" detected; sector size changed to {sectorSize}")
+    
+  def append(self, indexline: Index):
+    self.indexes.append(indexline)
 
-class ZeroBinFilesException(Exception):
-  pass
+  def appends(self, indexes: list[Index]):
+    self.indexes += indexes
 
-class BinFilesMissingException(Exception):
-  pass
+  def remove(self, indexline: Index):
+    self.indexes.remove(indexline)
+
+  def removes(self, indexes: list[Index]):
+    self.indexes = [ind for ind in self.indexes if ind not in indexes]
+
+  @overload
+  def get(self) -> tuple[int, list[Index]]: ...
+
+  @overload
+  def get(self, i: int) -> Index: ...
+
+  def get(self, i: int | None = None) :
+    if i is not None:
+      return self.indexes[i]
+    return (len(self.indexes), self.indexes)
+
+  def find(self, indexline: Index):
+    return self.indexes.index(indexline)
+
+class Bin:
+  def __init__(self, path: str):
+    self.path = path
+    self.filename = os.path.basename(self.path)
+    self.tracks: list[Track] = []
+    self.size = os.path.getsize(self.path)
+  
+  def append(self, tracksect: Track):
+    self.tracks.append(tracksect)
+  
+  def appends(self, tracks: list[Track]):
+    self.tracks += tracks
+
+  def remove(self, tracksect: Track):
+    self.tracks.remove(tracksect)
+
+  def removes(self, tracks: list[Track]):
+    self.tracks = [trk for trk in self.tracks if trk not in tracks]
+
+  @overload
+  def get(self) -> tuple[int, list[Track]]: ...
+
+  @overload
+  def get(self, i: int) -> Track: ...
+
+  def get(self, i: int | None = None):
+    if i is not None:
+      return self.tracks[i]
+    return (len(self.tracks), self.tracks)
+
+  def find(self, tracksect: Track):
+    return self.tracks.index(tracksect)
+
+class Cue:
+  def __init__(self):
+    self.files: list[Bin] = []
+  
+  def readCue(self, cuePath: str):
+    cue = open(cuePath, "r")
+    currentFile: Bin | None = None
+    currentTrack: Track | None = None
+    for line in cue:
+      line = line.lstrip().replace("\n", "")
+      match line[:5]:
+        case "FILE ":
+          name = " ".join(line.split(" ")[1:-1])[1:-1]
+          path = os.path.join(os.path.dirname(cuePath), name)
+          if not os.access(path, os.F_OK | os.R_OK):
+            err(f"Bin file not found, or is not readable: {path}")
+            raise BinFilesMissingException
+          else:
+            currentFile = Bin(path)
+            self.append(currentFile)
+        case "TRACK":
+          sec = line.split(" ")
+          if currentFile is not None:
+            currentTrack = Track(sec[2]) #type:ignore
+            currentFile.append(currentTrack)
+        case "INDEX":
+          sec = line.split(" ")
+          if currentTrack is not None:
+            currentTrack.append({"stamp": sec[2], "fileOffset": stamp_to_sect(sec[2])})
+        case _: pass
+    if VERBOSE:
+      for f in self.files:
+        dbg("-- File --")
+        dbg(f"Path: {f.path}")
+        dbg(f"Size: {f.size}")
+        dbg("Tracks:")
+        for t in f.tracks:
+          dbg("\t-- Track --")
+          dbg(f"\tTrack number: {t.trackNum}")
+          dbg(f"\tType: {t.trackType}")
+          if t.sectors:
+            dbg(f"\tSectors: {t.sectors}")
+          dbg(f"\tIndexes: {repr(t.indexes)}")
+    return self.files
+
+  def genCue(self):
+    cue = ""
+    tracks = 1
+    for b in self.get()[1]:
+      cue += f"FILE \"{os.path.basename(b.path)}\" BINARY\n"
+      for t in b.get()[1]:
+        cue += f"  TRACK {tracks:02d} {t.trackType}\n"
+        for x, i in enumerate(t.get()[1]):
+          cue += f"    INDEX {"01" if t.trackType != "AUDIO" else f"{x:02d}"} {i["stamp"]}\n"
+        tracks += 1
+    return cue
+
+  def append(self, binfile: Bin):
+    self.files.append(binfile)
+
+  def appends(self, bins: list[Bin]):
+    self.files += bins
+  
+  def remove(self, binfile: Bin):
+    self.files.remove(binfile)
+
+  def removes(self, bins: list[Bin]):
+    self.files = [fil for fil in self.files if fil not in bins]
+
+  @overload
+  def get(self) -> tuple[int, list[Bin]]: ...
+
+  @overload
+  def get(self, i: int) -> Bin: ...
+  
+  def get(self, i: int | None = None):
+    if i is not None:
+      return self.files[i]
+    return (len(self.files), self.files)
+
+  def find(self, binfile: Bin):
+    return self.files.index(binfile)
+
+  def lines(self):
+    total = 0
+    for b in self.files:
+      for t in b.tracks:
+        total += t.get()[0]
+      total += b.get()[0]
+    total += self.get()[0]
+    return total
 
 def sect_to_stamp(sectorCount: int):
   # 75 sectors per second
-  minutes = sectorCount / 4500
-  seconds = (sectorCount % 4500) / 75
-  fields = sectorCount % 75
-  return f"{minutes:02d}:{seconds:02d}:{fields:02d}"
+  return f"{sectorCount / 4500:02d}:{(sectorCount % 4500) / 75:02d}:{sectorCount % 75:02d}"
 
 def stamp_to_sect(stamp: str):
   # 75 sectors per second
-  m = re.match(r"(\d+):(\d+):(\d+)", stamp)
-  minutes = int(m.group(1))
-  seconds = int(m.group(2))
-  fields = int(m.group(3))
-  return fields + (seconds * 75) + (minutes * 60 * 75)
+  sec = stamp.split(":")
+  return int(sec[2]) + (int(sec[1]) * 75) + (int(sec[0]) * 4500)
 
 # Generates track filename based on redump naming convention
 # (Note: prefix should NEVER contain a path; this function deals only in filenames)
-def track_filename(prefix: str, track_num: int, track_count: int):
-  # Redump is strangely inconsistent in their datfiles and cuesheets when it
-  # comes to track numbers. The naming convention currently seems to be:
-  # If there is exactly one track: "" (nothing)
-  # If there are less than 10 tracks: "Track 1", "Track 2", etc.
-  # If there are more than 10 tracks: "Track 01", "Track 02", etc.
-  #
-  # It'd be nice if it were consistently %02d!
-  #
+def trackFilename(name: str, binfile: Bin, tracksect: Track):
   # TODO: Migrate everything to pathlib
-  if track_count == 1:
-    return f"{prefix}.bin"
-  if track_count > 9:
-    return f"{prefix} (Track {track_num:02d}).bin"
-  return f"{prefix} (Track {track_num}).bin"
+  trackCount = len(binfile.tracks)
+  trackNum = binfile.trackNum(tracksect)
+  if trackCount == 1:
+    return f"{name}.bin"
+  if trackCount > 9:
+    return f"{name} (Track {trackNum:02d}).bin"
+  return f"{name} (Track {trackNum}).bin"
 
 # Generates a 'merged' cuesheet, that is, one bin file with tracks indexed within.
 def gen_merged_cuesheet(basename: str, files: list[File]):
@@ -246,7 +333,7 @@ def split_files(new_basename: str, merged_file: File, outdir: str):
             break
   return True
 
-def main():
+"""def main():
   parser = argparse.ArgumentParser(description="Using a cuesheet, merges numerous bin files into a single bin file and produces a new cuesheet with corrected offsets. Works great with Redump. Supports all block modes, but only binary track types.")
   parser.add_argument("cuefile", help="path to current cue file (bin files are expected in the same dir)")
   parser.add_argument("basename", help="name (without extension) for your new bin/cue files; will be placed in the same dir as input unless --outdir is specified")
@@ -352,4 +439,4 @@ def main():
   return True
 
 if not main():
-  sys.exit(1)
+  sys.exit(1)"""
