@@ -75,6 +75,9 @@ class Index(TypedDict):
   fileOffset: int
 
 class Track:
+  """ TODO: Concat single/multi fetch and delete methods into one of each.
+            Remove length return from get, and make a private method to return the length of indexes.
+            Fix how path is handled, it can currently be any string."""
   def __init__(self, trackType: TypeTrack):
     global sectorSize
     self.indexes: list[Index] = []
@@ -88,6 +91,17 @@ class Track:
         case _: pass
       if sectorSize != 2352:
         dbg(f"Track type \"{self.trackType}\" detected; sector size changed to {sectorSize}")
+  
+  @classmethod
+  def sect_to_stamp(cls, sectorCount: int):
+    # 75 sectors per second
+    return f"{sectorCount / 4500:02d}:{(sectorCount % 4500) / 75:02d}:{sectorCount % 75:02d}"
+
+  @classmethod
+  def stamp_to_sect(cls, stamp: str):
+    # 75 sectors per second
+    sec = stamp.split(":")
+    return int(sec[2]) + (int(sec[1]) * 75) + (int(sec[0]) * 4500)
     
   def append(self, indexline: Index):
     self.indexes.append(indexline)
@@ -116,6 +130,9 @@ class Track:
     return self.indexes.index(indexline)
 
 class Bin:
+  """ TODO: Concat single/multi fetch and delete methods into one of each.
+            Remove length return from get, and make a private method to return the length of tracks. Also need to make an private method to return the length of all tracks' indexes.
+            Fix how path is handled, it can currently be any string."""
   def __init__(self, path: str):
     self.path = path
     self.filename = os.path.basename(self.path)
@@ -149,6 +166,8 @@ class Bin:
     return self.tracks.index(tracksect)
 
 class Cue:
+  """ TODO: Concat single/multi fetch and delete methods into one of each.
+            Merge the functionality of get[0] and lines into count. (This will break many things!)"""
   def __init__(self):
     self.files: list[Bin] = []
   
@@ -168,17 +187,21 @@ class Cue:
           else:
             currentFile = Bin(path)
             self.append(currentFile)
+          continue
         case "TRACK":
           sec = line.split(" ")
           if currentFile is not None:
             currentTrack = Track(sec[2]) #type:ignore
             currentFile.append(currentTrack)
+          continue
         case "INDEX":
           sec = line.split(" ")
           if currentTrack is not None:
-            currentTrack.append({"stamp": sec[2], "fileOffset": stamp_to_sect(sec[2])})
+            currentTrack.append({"stamp": sec[2], "fileOffset": Track.stamp_to_sect(sec[2])})
+          continue
         case _: pass
-    if VERBOSE:
+    if VERBOSE: # FIXME
+      return self.files
       for f in self.files:
         dbg("-- File --")
         dbg(f"Path: {f.path}")
@@ -239,52 +262,69 @@ class Cue:
       total += b.get()[0]
     total += self.get()[0]
     return total
+  
+  def count(self, what: type[Bin] | type[Track] | type[Index] ):
+    count = 0
+    match what:
+      case _ if what is Bin:
+        return self.get()[0]
+      case _ if what is Track:
+        for b in self.get()[1]:
+          count += b.get()[0]
+        return count
+      case _ if what is Index:
+        for b in self.get()[1]:
+          for t in b.get()[1]:
+            count += t.get()[0]
+        return count
+      case _:
+        return count
 
-def sect_to_stamp(sectorCount: int):
-  # 75 sectors per second
-  return f"{sectorCount / 4500:02d}:{(sectorCount % 4500) / 75:02d}:{sectorCount % 75:02d}"
+@overload
+def trackFilename(name: str, binfile: Bin, tracksect: Track, /) -> str: ...
 
-def stamp_to_sect(stamp: str):
-  # 75 sectors per second
-  sec = stamp.split(":")
-  return int(sec[2]) + (int(sec[1]) * 75) + (int(sec[0]) * 4500)
+@overload
+def trackFilename(name: str, trackCount: int, trackNum: int, /) -> str: ...
 
 # Generates track filename based on redump naming convention
 # (Note: prefix should NEVER contain a path; this function deals only in filenames)
-def trackFilename(name: str, binfile: Bin, tracksect: Track):
-  # TODO: Migrate everything to pathlib
-  trackCount = len(binfile.tracks)
-  trackNum = binfile.trackNum(tracksect)
-  if trackCount == 1:
-    return f"{name}.bin"
-  if trackCount > 9:
-    return f"{name} (Track {trackNum:02d}).bin"
-  return f"{name} (Track {trackNum}).bin"
+def trackFilename(name: str, a: Bin | int, b: Track | int, /):
+  """ TODO: Migrate everything to pathlib
+            Create a case where a bin file could be split or merged into a number of files not equal to the number of tracks. Ie. a bin with 20 tracks split into four files of 5 tracks."""
+  if isinstance(a, Bin) and isinstance(b, Track):
+    trackCount = a.get()[0]
+    trackNum = a.find(b)
+  else:
+    trackCount = a
+    trackNum = 1
+  match trackCount:
+    case 1:
+      return f"{name}.bin"
+    case i if i > 9: #type:ignore
+      return f"{name} (Track {trackNum:02d}).bin"
+    case _:
+      return f"{name} (Track {trackNum}).bin"
 
 # Generates a 'merged' cuesheet, that is, one bin file with tracks indexed within.
-def gen_merged_cuesheet(basename: str, files: list[File]):
-  cuesheet: str = f"FILE \"{basename}.bin\" BINARY\n"
-  # One sector is (BLOCKSIZE) bytes
-  sector_pos: int = 0
-  for f in files:
-    for t in f.tracks:
-      cuesheet += f"  TRACK {t.num:02d} {t.track_type}\n"
-      for i in t.indexes:
-        cuesheet += f"    INDEX {i["id"]:02d} {sectors_to_cuestamp(sector_pos + i["file_offset"])}\n"
-    sector_pos += f.size / Track.globalBlocksize
-  return cuesheet
+def gen_merged_cuesheet(name: str, oldcue: Cue):
+  newcue = Cue()
+  newbin = Bin(os.path.join(os.getcwd(), name))
+  for b in oldcue.get()[1]:
+    for t in b.get()[1]:
+      newbin.append(t)
+  newcue.append(newbin)
+  return newcue
 
 # Generates a 'split' cuesheet, that is, with one bin file for every track.
-def gen_split_cuesheet(basename: str, merged_file: File):
-  cuesheet = ""
-  for t in merged_file.tracks:
-    track_fn = track_filename(basename, t.num, len(merged_file.tracks))
-    cuesheet += f"FILE \"{track_fn}\" BINARY\n"
-    cuesheet += f"  TRACK {t.num:02d} {t.track_type}\n"
-    for i in t.indexes:
-      sector_pos = i["file_offset"] - t.indexes[0]["file_offset"]
-      cuesheet += f"    INDEX {i["id"]:02d} {sectors_to_cuestamp(sector_pos)}\n"
-  return cuesheet
+def gen_split_cuesheet(name: str, oldcue: Cue):
+  # TODO: Change newbin trackFilename call to account for the possibility of multiple bin files with multiple tracks.
+  newcue = Cue()
+  for b in oldcue.get()[1]:
+    for t in b.get()[1]:
+      newbin = Bin(trackFilename(name, oldcue.count(Track), oldcue.count(Bin)))
+      newbin.append(t)
+      newcue.append(newbin)
+  return newcue
 
 # Merges files together to new file `merged_filename`, in listed order.
 def merge_files(merged_filename: str, files: list[File]):
