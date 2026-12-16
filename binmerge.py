@@ -25,17 +25,22 @@
 #  Please report any bugs on GitHub: https://github.com/putnam/binmerge
 #
 #
-import argparse, os, sys, textwrap, traceback
+import argparse, os, sys, textwrap, traceback, warnings
 from typing import Literal, TypedDict, overload
 VERBOSE = False
 VERSION_STRING = "1.0.3"
 TypeTrack = Literal["AUDIO", "CDG", "MODE1/2048", "MODE1/2352", "MODE2/2336", "MODE2/2352", "CDI/2336", "CDI/2352"]
 sectorSize = 2352
 
+# TODO: Move common/repeated methods to an inheritable class.
+
 class ZeroBinFilesException(Exception):
   pass
 
 class BinFilesMissingException(Exception):
+  pass
+
+class BinFilesMissingWarning(UserWarning):
   pass
 
 def print_license():
@@ -77,7 +82,8 @@ class Index(TypedDict):
 class Track:
   """ TODO: Concat single/multi fetch and delete methods into one of each.
             Remove length return from get, and make a private method to return the length of indexes.
-            Fix how path is handled, it can currently be any string."""
+            Fix how path is handled, it can currently be any string.
+            Make variables private."""
   def __init__(self, trackType: TypeTrack):
     global sectorSize
     self.indexes: list[Index] = []
@@ -132,7 +138,8 @@ class Track:
 class Bin:
   """ TODO: Concat single/multi fetch and delete methods into one of each.
             Remove length return from get, and make a private method to return the length of tracks. Also need to make an private method to return the length of all tracks' indexes.
-            Fix how path is handled, it can currently be any string."""
+            Fix how path is handled, it can currently be any string.
+            Make variables private."""
   def __init__(self, path: str):
     self.path = path
     self.filename = os.path.basename(self.path)
@@ -167,7 +174,8 @@ class Bin:
 
 class Cue:
   """ TODO: Concat single/multi fetch and delete methods into one of each.
-            Merge the functionality of get[0] and lines into count. (This will break many things!)"""
+            Merge the functionality of get[0] and lines into count. (This will break many things!)
+            Make variables private."""
   def __init__(self):
     self.files: list[Bin] = []
   
@@ -182,8 +190,8 @@ class Cue:
           name = " ".join(line.split(" ")[1:-1])[1:-1]
           path = os.path.join(os.path.dirname(cuePath), name)
           if not os.access(path, os.F_OK | os.R_OK):
-            err(f"Bin file not found, or is not readable: {path}")
-            raise BinFilesMissingException
+            warnings.warn(f"Bin file not found, or is not readable: {path}", BinFilesMissingWarning)
+            return False
           else:
             currentFile = Bin(path)
             self.append(currentFile)
@@ -200,8 +208,18 @@ class Cue:
             currentTrack.append({"stamp": sec[2], "fileOffset": Track.stamp_to_sect(sec[2])})
           continue
         case _: pass
+    for b in self.get()[1]:
+      binget = b.get()
+      fsect = os.path.getsize(b.path) // sectorSize
+      if binget[0] == 1:
+        b.get(0).sectors = fsect
+      else:
+        for i, t in enumerate(binget[1]):
+          while i < binget[0] - 1 :
+            t.sectors = Track.stamp_to_sect(binget[1][i+1].get(0)["stamp"]) - Track.stamp_to_sect(t.get(0)["stamp"])
+          t.sectors = fsect - Track.stamp_to_sect(t.get(0)["stamp"])
     if VERBOSE: # FIXME
-      return self.files
+      return True
       for f in self.files:
         dbg("-- File --")
         dbg(f"Path: {f.path}")
@@ -214,7 +232,7 @@ class Cue:
           if t.sectors:
             dbg(f"\tSectors: {t.sectors}")
           dbg(f"\tIndexes: {repr(t.indexes)}")
-    return self.files
+    return True
 
   def genCue(self):
     cue = ""
@@ -327,16 +345,15 @@ def gen_split_cuesheet(name: str, oldcue: Cue):
   return newcue
 
 # Merges files together to new file `merged_filename`, in listed order.
-def merge_files(merged_filename: str, files: list[File]):
-  if os.path.exists(merged_filename):
-    err(f"Target merged bin path already exists: {merged_filename}")
-    return False
+def merge_files(name: str, cue: Cue):
+  """if os.path.exists(name):
+    err(f"Target merged bin path already exists: {name}")
+    return False"""
 
-  # cat is actually a bit faster, but this is multi-platform and no special-casing
-  chunksize = 1024 * 1024
-  with open(merged_filename, "wb") as outfile:
-    for f in files:
-      with open(f.filename, "rb") as infile:
+  chunksize = 16384 * 16384 # NOTE: This was originally 1MiB (1024 * 1024). I'm unsure if this really matters, it may have 11 years ago, but now I don't believe anyone is going to be running this on a machine with less than 4GiB of RAM. 256MiB should prove to be much quicker overall.
+  with open(name, "wb") as outfile:
+    for b in cue.get()[1]:
+      with open(b.path, "rb") as infile:
         while True:
           chunk = infile.read(chunksize)
           if not chunk:
@@ -345,33 +362,31 @@ def merge_files(merged_filename: str, files: list[File]):
   return True
 
 # Writes each track in a File to a new file
-def split_files(new_basename: str, merged_file: File, outdir: str):
-  with open(merged_file.filename, "rb") as infile:
+def split_files(name: str, cue: Cue):
+  """with open(merged_file.filename, "rb") as infile:
     # Check all tracks for potential file-clobbering first before writing anything
+    # I'm not gonna do that ;-;
     for t in merged_file.tracks:
       out_basename = track_filename(new_basename, t.num, len(merged_file.tracks))
       out_path = os.path.join(outdir, out_basename)
       if os.path.exists(out_path):
         err(f"Target bin path already exists: {out_path}")
-        return False
+        return False"""
 
-    for t in merged_file.tracks:
-      chunksize = 1024 * 1024 # Why?
-      out_basename = track_filename(new_basename, t.num, len(merged_file.tracks))
-      out_path = os.path.join(outdir, out_basename)
-      tracksize = t.sectors * Track.globalBlocksize
-      written = 0
-      with open(out_path, "wb") as outfile:
-        dbg(f"Writing bin file: {out_path}")
-        while True:
-          if chunksize + written > tracksize:
-            chunksize = tracksize - written
-          chunk = infile.read(chunksize)
-          outfile.write(chunk)
-          written += chunksize
-          if written == tracksize:
-            break
-  return True
+    for b in cue.get()[1]:
+      for t in b.get()[1]:
+        chunksize = 16384 * 16384
+        written = 0
+        with open(name, "wb") as outfile:
+          while True:
+            if chunksize + written > tracksize:
+              chunksize = tracksize - written
+            chunk = infile.read(chunksize)
+            outfile.write(chunk)
+            written += chunksize
+            if written == tracksize:
+              break
+    return True
 
 """def main():
   parser = argparse.ArgumentParser(description="Using a cuesheet, merges numerous bin files into a single bin file and produces a new cuesheet with corrected offsets. Works great with Redump. Supports all block modes, but only binary track types.")
