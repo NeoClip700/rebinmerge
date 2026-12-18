@@ -83,7 +83,8 @@ class Track:
   """ TODO: Concat single/multi fetch and delete methods into one of each.
             Remove length return from get, and make a private method to return the length of indexes.
             Fix how path is handled, it can currently be any string.
-            Make variables private."""
+            Make variables private.
+            Assuming the above has been completed, remove all data length conversion methods and add a method to retrieve a track's sectors, with various options for converting to different length forms."""
   def __init__(self, trackType: TypeTrack):
     global sectorSize
     self.indexes: list[Index] = []
@@ -101,13 +102,31 @@ class Track:
   @classmethod
   def sect_to_stamp(cls, sectorCount: int):
     # 75 sectors per second
-    return f"{sectorCount / 4500:02d}:{(sectorCount % 4500) / 75:02d}:{sectorCount % 75:02d}"
+    return f"{sectorCount // 4500:02d}:{(sectorCount % 4500) // 75:02d}:{sectorCount % 75:02d}"
 
   @classmethod
   def stamp_to_sect(cls, stamp: str):
     # 75 sectors per second
     sec = stamp.split(":")
     return int(sec[2]) + (int(sec[1]) * 75) + (int(sec[0]) * 4500)
+
+  @classmethod
+  def sect_to_byte(cls, sectorCount: int):
+    return sectorCount * sectorSize
+
+  @classmethod
+  def byte_to_sect(cls, byteCount: int):
+    return (byteCount // sectorSize) + (1 if (byteCount % sectorSize) else 0)
+
+  @classmethod
+  def stamp_to_byte(cls, stamp: str):
+    sectorCount = cls.stamp_to_sect(stamp)
+    return cls.sect_to_byte(sectorCount)
+
+  @classmethod
+  def byte_to_stamp(cls, byteCount: int):
+    sectorCount = cls.byte_to_sect(byteCount)
+    return cls.sect_to_stamp(sectorCount)
     
   def append(self, indexline: Index):
     self.indexes.append(indexline)
@@ -373,20 +392,12 @@ def split_files(name: str, cue: Cue):
         err(f"Target bin path already exists: {out_path}")
         return False"""
 
-    for b in cue.get()[1]:
+  for b in cue.get()[1]:
+    with open(b.path, "rb") as infile:
       for t in b.get()[1]:
-        chunksize = 16384 * 16384
-        written = 0
-        with open(name, "wb") as outfile:
-          while True:
-            if chunksize + written > tracksize:
-              chunksize = tracksize - written
-            chunk = infile.read(chunksize)
-            outfile.write(chunk)
-            written += chunksize
-            if written == tracksize:
-              break
-    return True
+        with open(name, "wb") as outfile: # FIXME: This won't work, name needs to change every track. Change only after proper path handling has been implemented
+          outfile.write(infile.read(Track.sect_to_byte(t.sectors)))
+  return True
 
 """def main():
   parser = argparse.ArgumentParser(description="Using a cuesheet, merges numerous bin files into a single bin file and produces a new cuesheet with corrected offsets. Works great with Redump. Supports all block modes, but only binary track types.")
